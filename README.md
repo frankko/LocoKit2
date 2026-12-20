@@ -1,5 +1,8 @@
 # LocoKit2
 
+This branch is [LocoKit2](https://github.com/sobri909/LocoKit2) without its HealthKit support, for apps that
+don't use Health data. Everything else follows upstream, the health columns in the database schema included.
+
 A ground up rebuild of LocoKit, providing a modern Swift framework for timeline data recording and processing.
 
 ## Features

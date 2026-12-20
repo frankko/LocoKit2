@@ -11,7 +11,7 @@ import os
 public enum Log {
 
     public enum Subsystem: String, CaseIterable, Sendable {
-        case misc, lifecycle, locomotion, database, appgroup, tasks, timeline, activitytypes, places, healthkit, ui,
+        case misc, lifecycle, locomotion, database, appgroup, tasks, timeline, activitytypes, places, ui,
              importing, exporting
     }
 
