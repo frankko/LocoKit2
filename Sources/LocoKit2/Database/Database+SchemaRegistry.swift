@@ -141,8 +141,25 @@ extension Database {
         appIndexDefinitions += indexes
     }
 
-    static var allTriggerDefinitions: [TriggerDefinition] { triggerDefinitions + appTriggerDefinitions }
-    static var allIndexDefinitions: [IndexDefinition] { indexDefinitions + appIndexDefinitions }
+    /// Names of LocoKit2 triggers and indexes the host app does without, because it uses none of the
+    /// features that read them and they cost it storage and writes. Registered like the app's own
+    /// definitions: once, before migrations run.
+    nonisolated(unsafe) static var retiredSchemaNames: Set<String> = []
+
+    /// Leave the named LocoKit2 triggers and indexes out of the registry. Table rebuilds and the
+    /// launch-time repair then stop creating them, and the audit stops reporting them missing.
+    /// Nothing live is dropped here: the initial schema still creates the indexes, so dropping
+    /// what a store already carries is the app's job.
+    public static func registerRetiredSchema(_ names: Set<String>) {
+        retiredSchemaNames.formUnion(names)
+    }
+
+    static var allTriggerDefinitions: [TriggerDefinition] {
+        (triggerDefinitions + appTriggerDefinitions).filter { !retiredSchemaNames.contains($0.name) }
+    }
+    static var allIndexDefinitions: [IndexDefinition] {
+        (indexDefinitions + appIndexDefinitions).filter { !retiredSchemaNames.contains($0.name) }
+    }
 
     // MARK: - Creating from the registry
 
@@ -285,7 +302,7 @@ extension Database {
                     try db.execute(sql: "CREATE TABLE IF NOT EXISTS \"\(referenced)\" (\"id\" TEXT PRIMARY KEY)")
                 }
             }
-            return try derivedIndexes(on: table, in: db)
+            return try derivedIndexes(on: table, in: db).filter { !retiredSchemaNames.contains($0.name) }
         }
     }
 
@@ -348,6 +365,11 @@ extension Database {
                 continue
             }
             let canonical = "\(table)_" + stray.dropFirst(strayPrefix.count)
+            if retiredSchemaNames.contains(canonical) {
+                try db.execute(sql: "DROP INDEX IF EXISTS \"\(stray)\"")
+                Log.info("schema rebuild: dropped \(stray) (\(canonical) is retired)", subsystem: .database)
+                continue
+            }
             let unique = (row["unique"] as Int64? ?? 0) == 1
             let columns: [String] = try Row.fetchAll(db, sql: "PRAGMA index_info(\"\(stray)\")")
                 .compactMap { $0["name"] as String? }
@@ -410,11 +432,11 @@ extension Database {
         let stray: String?
     }
 
-    /// A stray whose canonical already exists: nothing to build, just a drop.
+    /// A stray whose canonical already exists, or is retired (nil): nothing to build, just a drop.
     struct StrayDrop: Sendable {
         let table: String
         let stray: String
-        let canonical: String
+        let canonical: String?
     }
 
     struct SchemaRepairPlan: Sendable {
@@ -442,7 +464,9 @@ extension Database {
                     continue
                 }
                 let canonical = "\(table)_" + stray.dropFirst(strayPrefix.count)
-                if live.contains(canonical) {
+                if retiredSchemaNames.contains(canonical) {
+                    plan.drops.append(StrayDrop(table: table, stray: stray, canonical: nil))
+                } else if live.contains(canonical) {
                     plan.drops.append(StrayDrop(table: table, stray: stray, canonical: canonical))
                 } else {
                     let columns: [String] = try Row.fetchAll(db, sql: "PRAGMA index_info(\"\(stray)\")")
@@ -470,8 +494,13 @@ extension Database {
         return plan
     }
 
-    /// Drop a stray whose canonical exists — only if the two agree on columns and uniqueness.
+    /// Drop a stray whose canonical is retired, or exists — then only if the two agree on columns and uniqueness.
     static func drop(_ drop: StrayDrop, in db: GRDB.Database) throws {
+        guard let canonical = drop.canonical else {
+            try db.execute(sql: "DROP INDEX IF EXISTS \"\(drop.stray)\"")
+            Log.info("schema repair: dropped \(drop.stray) (its canonical name is retired)", subsystem: .database)
+            return
+        }
         func shape(_ name: String) throws -> ([String], Bool) {
             let columns: [String] = try Row.fetchAll(db, sql: "PRAGMA index_info(\"\(name)\")").compactMap { $0["name"] as String? }
             let unique = try Row.fetchAll(db, sql: "PRAGMA index_list(\"\(drop.table)\")")
@@ -480,13 +509,13 @@ extension Database {
             return (columns, unique)
         }
         let (strayColumns, strayUnique) = try shape(drop.stray)
-        let (canonicalColumns, canonicalUnique) = try shape(drop.canonical)
+        let (canonicalColumns, canonicalUnique) = try shape(canonical)
         guard strayColumns == canonicalColumns, strayUnique == canonicalUnique else {
-            Log.error("schema repair: keeping \(drop.stray) — \(drop.canonical) exists with different columns", subsystem: .database)
+            Log.error("schema repair: keeping \(drop.stray) — \(canonical) exists with different columns", subsystem: .database)
             return
         }
         try db.execute(sql: "DROP INDEX IF EXISTS \"\(drop.stray)\"")
-        Log.info("schema repair: dropped duplicate \(drop.stray) (\(drop.canonical) already in place)", subsystem: .database)
+        Log.info("schema repair: dropped duplicate \(drop.stray) (\(canonical) already in place)", subsystem: .database)
     }
 
     /// Create one canonical index, then drop the stray it replaces, if any. One transaction per
